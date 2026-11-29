@@ -75,8 +75,13 @@
   Create: `curl -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H
   "Accept: application/vnd.github+json"
   https://api.github.com/repos/kooijmanknoworries/parpar/releases -d '{...}'`
-  then upload to the returned `upload_url` with
-  `-H "Content-Type: application/octet-stream" --data-binary @dist/parpar.exe`.
+  then upload the asset with a **raw binary PUT** to `upload_url?name=...`
+  (Python `urllib.request.Request(url, data=file_bytes, method="PUT",
+  headers={"Content-Type":"application/octet-stream", ...})`). DO NOT use
+  `curl -F`/multipart: that endpoint stores the *raw request body*, so
+  `-F` uploads the whole multipart envelope (boundary at byte 0) as the
+  asset — it looked valid by name/size but was not a PE. Always verify by
+  downloading the asset and comparing md5 with the local file.
 - Monitor e2e recipe (CLI): damage a source block тЖТ `par2 monitor -t5 -k <dir>`
   тЖТ expect scan summary, per-file "repaired", "Repaired N block(s).", then a
   quiet second pass (no re-verify); with default (no -k) expect
