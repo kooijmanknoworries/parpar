@@ -2,6 +2,18 @@
 
 All notable changes to ParPar are documented here.
 
+## v1.3.0 - 2026-11-29
+
+### Added
+* **Repair of files with a missing chunk in the middle.** When bytes are deleted (or inserted) somewhere inside a source file, every block after the gap sits at a shifted offset, so the position-by-position check reported far more missing blocks than are real — a set like this was previously given up on as "needs N more recovery blocks" even though QuickPar could repair it. The repairer now slides a block-sized window over the whole file (a rolling CRC-32, O(1) per byte, with MD5 confirmation — the same technique QuickPar uses), recovers the shifted blocks, reconstructs only the truly missing ones, and reassembles the file with every block at its canonical offset.
+* **Safe reassembly with verification.** A rebuilt file is written to a temp file and verified against the set's stored full-file MD5 before it replaces the original; the damaged original is kept as `<name>.1`. If verification ever fails, the original is left untouched.
+* **`RollingCrc32`** (`Par2.Core`): an exact sliding CRC-32 over a fixed-size window for the scan above.
+
+### Changed
+* The repairer reads present blocks from the offset they were actually found at (instead of always `blockIndex * blockSize`), so shifted data is fed to the Reed-Solomon solver correctly.
+
+Verified against a real damaged set (`testset3`): 125 blocks appeared missing at their canonical offsets; the sliding scan found 63 of them intact-but-shifted, leaving 62 truly missing, which were reconstructed from 100 recovery blocks — the repaired file's MD5 matches the stored full-file hash. Regression-tested with new `ShiftedBlocksTests` (mid-file deletion, larger 2 MB case, aligned-damage in-place repair, and a rolling-CRC-vs-CRC check).
+
 ## v1.2.0 - 2026-11-29
 
 ### Added

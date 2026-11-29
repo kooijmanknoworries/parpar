@@ -64,6 +64,7 @@ public sealed class Par2Repairer
         // Candidate data files (everything in baseDirectory that is not a par2).
         var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var bySize = new Dictionary<long, List<string>>();
+        var candidates = new List<string>();
         // Downloaders and file managers often rename the parts of a split
         // archive: "movie.7z.001" may arrive as "movie.7z.001.1" (or the whole
         // single-file archive as "movie.7z.1"). Expected name + a separator +
@@ -80,6 +81,7 @@ public sealed class Par2Repairer
                 var info = new FileInfo(f);
                 if (!info.Exists)
                     continue;
+                candidates.Add(f);
                 byName[info.Name] = f;
                 if (!bySize.TryGetValue(info.Length, out var list))
                     bySize[info.Length] = list = new List<string>();
@@ -96,7 +98,7 @@ public sealed class Par2Repairer
         }
 
         var reports = new List<FileReport>();
-        var perFile = new (int Blocks, string? Path, bool Full, bool[] Present)[fileIds.Length];
+        var perFile = new (int Blocks, string? Path, bool Full, bool[] Present, long[] Offsets)[fileIds.Length];
         int totalBlocks = 0;
 
         // ---- Match each description to a file and determine block presence ----
@@ -106,11 +108,11 @@ public sealed class Par2Repairer
             var desc = set.Descriptions.FirstOrDefault(d => fileIds[fi].Equals(d.FileId));
             if (desc == null)
             {
-                perFile[fi] = (0, null, false, Array.Empty<bool>());
+                perFile[fi] = (0, null, false, Array.Empty<bool>(), Array.Empty<long>());
                 continue;
             }
             var verif = set.Verifications.FirstOrDefault(v => desc.FileId.Equals(v.FileId));
-            var matched = await MatchAndVerifyAsync(desc, verif, byName, bySize, bySuffix, blockSize, ct);
+            var matched = await MatchAndVerifyAsync(desc, verif, byName, bySize, bySuffix, candidates, blockSize, ct);
             perFile[fi] = matched;
             int missing = matched.Present.Count(p => !p);
             reports.Add(new FileReport(desc.FileName, matched.Path, matched.Blocks, missing, DescribeProblem(matched)));
@@ -129,6 +131,7 @@ public sealed class Par2Repairer
         var globalPresent = new bool[totalBlocks];
         var blockFile = new int[totalBlocks];
         var blockInFile = new int[totalBlocks];
+        var blockOffset = new long[totalBlocks];
         int pos = 0;
         for (int fi = 0; fi < fileIds.Length; fi++)
         {
@@ -137,12 +140,24 @@ public sealed class Par2Repairer
                 globalPresent[pos] = perFile[fi].Present[b];
                 blockFile[pos] = fi;
                 blockInFile[pos] = b;
+                blockOffset[pos] = perFile[fi].Offsets[b];
                 pos++;
             }
         }
 
         int missingCount = globalPresent.Count(p => !p);
         int available = set.Recovery.Count;
+
+        // True when any present block was found somewhere other than its
+        // canonical offset (b * blockSize): the file has a gap, so later
+        // blocks sit earlier than expected. In-place patching would then
+        // overwrite healthy data, so the result is assembled as a fresh file.
+        bool hasShifted = false;
+        for (int g = 0; g < totalBlocks && !hasShifted; g++)
+            if (globalPresent[g] && blockOffset[g] != (long)blockInFile[g] * blockSize)
+                hasShifted = true;
+        if (hasShifted && missingCount > 0)
+            Log("Blocks are found shifted in the file (data missing mid-file); the repaired file will be written as a new file and verified.");
 
         Log($"You have {totalBlocks - missingCount} out of {totalBlocks} source blocks.");
         if (missingCount > 0)
@@ -157,10 +172,34 @@ public sealed class Par2Repairer
             }
         }
 
-        if (missingCount == 0)
+        if (missingCount == 0 && !hasShifted)
         {
             Log("All source files are intact.");
             return new RepairReport(RepairStatus.Ok, fileIds.Length, totalBlocks, 0, available, reports, "All source files verified OK.");
+        }
+
+        // Every block is present but some sit at a shifted offset (a
+        // mid-file deletion moved them earlier): no Reed Solomon is needed,
+        // the file just has to be reassembled with each block at its
+        // canonical offset.
+        if (missingCount == 0)
+        {
+            if (!repair)
+            {
+                Log("All source blocks are present but out of order; run repair to reassemble the file.");
+                return new RepairReport(RepairStatus.NotRepairable, fileIds.Length, totalBlocks, 0, available, reports,
+                    "All blocks present but shifted (data missing mid-file); run repair to reassemble.");
+            }
+            Log("All source blocks are present but out of order (data missing mid-file); reassembling the file.");
+            var (swapped0, written0) = await BuildNewFilesAsync(set, perFile, fileIds, blockInFile, blockOffset,
+                Array.Empty<byte[]>(), new List<int>(), blockSize, totalBlocks, ct, progress);
+            ReportProgress(progress, 1, 1, 0, 0, 1); // 100
+            if (!swapped0)
+                return new RepairReport(RepairStatus.NotRepairable, fileIds.Length, totalBlocks, 0, available, reports,
+                    "Reassembled file failed its final verification; the original was left in place.");
+            Log($"Wrote {written0} bytes to disk.");
+            return new RepairReport(RepairStatus.Repaired, fileIds.Length, totalBlocks, 0, available, reports,
+                "Reassembled the file: all blocks were present but shifted by a mid-file deletion.");
         }
 
         if (!repair)
@@ -209,10 +248,14 @@ public sealed class Par2Repairer
             ct.ThrowIfCancellationRequested();
             int fi = blockFile[g];
             int b = blockInFile[g];
-            var (pfBlocks, pfPath, pfFull, pfPresent) = perFile[fi];
+            var (pfBlocks, pfPath, pfFull, pfPresent, pfOffsets) = perFile[fi];
             if (pfPath == null)
                 continue;
-            await ReadBlockZeroPaddedAsync(pfPath, b, blockSize, inputBuf, ct);
+            // Blocks are read from the offset they were found at, not their
+            // canonical position: a mid-file deletion shifts later blocks
+            // earlier, so b * blockSize is wrong for them.
+            long at = pfOffsets[b];
+            await ReadRangeZeroPaddedAsync(pfPath, at, blockSize, inputBuf, ct);
             rs.Process((int)blockSize, inputIndex, inputBuf, outputs);
             inputIndex++;
             ReportProgress(progress, inputIndex, totalInput, progressBase, progressSpan, 1);
@@ -242,31 +285,147 @@ public sealed class Par2Repairer
                 missingGlobals.Add(g);
 
         long totalWritten = 0;
-        for (int r = 0; r < missingCount; r++)
+        if (hasShifted)
         {
-            ct.ThrowIfCancellationRequested();
-            int g = missingGlobals[r];
-            int fi = blockFile[g];
-            int b = blockInFile[g];
-            var (pfBlocks, pfPath, pfFull, pfPresent) = perFile[fi];
-            if (pfPath == null)
-                continue;
-            var desc = set.Descriptions.FirstOrDefault(d => fileIds[fi].Equals(d.FileId));
-            long offset = (long)b * blockSize;
-            long writeLen = (long)outputs[r].Length;
-            if (desc != null && offset + writeLen > (long)desc.FileLength)
-                writeLen = (long)desc.FileLength - offset;
-            if (writeLen <= 0)
-                continue;
-            await WriteBlockAsync(pfPath, offset, outputs[r], writeLen, ct);
-            totalWritten += writeLen;
-            ReportProgress(progress, r + 1, missingCount, 85, 15, 0);
+            // Blocks are out of alignment: patching in place would overwrite
+            // healthy data. Reassemble the file fresh — every present block
+            // from the offset it was found at, every missing block from the
+            // reconstruction — verify the whole file, then swap it in.
+            var (swapped, written) = await BuildNewFilesAsync(set, perFile, fileIds, blockInFile, blockOffset,
+                outputs, missingGlobals, blockSize, totalBlocks, ct, progress);
+            totalWritten = written;
+            if (!swapped)
+                return new RepairReport(RepairStatus.NotRepairable, fileIds.Length, totalBlocks, missingCount, available, reports,
+                    "Repaired data was computed but the new file failed its final verification; the original was left in place.");
+        }
+        else
+        {
+            for (int r = 0; r < missingCount; r++)
+            {
+                ct.ThrowIfCancellationRequested();
+                int g = missingGlobals[r];
+                int fi = blockFile[g];
+                int b = blockInFile[g];
+                var (pfBlocks, pfPath, pfFull, pfPresent, pfOffsets) = perFile[fi];
+                if (pfPath == null)
+                    continue;
+                var desc = set.Descriptions.FirstOrDefault(d => fileIds[fi].Equals(d.FileId));
+                long offset = (long)b * blockSize;
+                long writeLen = (long)outputs[r].Length;
+                if (desc != null && offset + writeLen > (long)desc.FileLength)
+                    writeLen = (long)desc.FileLength - offset;
+                if (writeLen <= 0)
+                    continue;
+                await WriteBlockAsync(pfPath, offset, outputs[r], writeLen, ct);
+                totalWritten += writeLen;
+                ReportProgress(progress, r + 1, missingCount, 85, 15, 0);
+            }
         }
 
         ReportProgress(progress, 1, 1, 0, 0, 1); // 100
         Log($"Wrote {totalWritten} bytes to disk.");
         return new RepairReport(RepairStatus.Repaired, fileIds.Length, totalBlocks, missingCount, available, reports,
             $"Repaired {missingCount} block(s).");
+    }
+
+    /// <summary>
+    /// Rebuild every damaged source file from scratch — present blocks copied
+    /// from the offset they were found at, missing blocks from the Reed
+    /// Solomon reconstruction — write each to a temp file, verify the whole
+    /// file against its stored full-file MD5, and only then swap it into
+    /// place (the damaged original is kept as "&lt;name&gt;.1"). Used when
+    /// blocks were found shifted, where patching in place would overwrite
+    /// healthy data. Returns (didSwap, bytesWritten).
+    /// </summary>
+    private async Task<(bool Ok, long BytesWritten)> BuildNewFilesAsync(
+        RecoverySet set, (int Blocks, string? Path, bool Full, bool[] Present, long[] Offsets)[] perFile,
+        Md5Hash[] fileIds, int[] blockInFile, long[] blockOffset,
+        byte[][] outputs, List<int> missingGlobals, long blockSize, int totalBlocks,
+        CancellationToken ct, IProgress<int>? progress)
+    {
+        var outputsByGlobal = new Dictionary<int, byte[]>();
+        for (int r = 0; r < missingGlobals.Count; r++)
+            outputsByGlobal[missingGlobals[r]] = outputs[r];
+
+        // Global base offset of each file's blocks (files are laid out in
+        // main.FileIds order), so (fi, b) -> global index is a prefix sum.
+        var baseOf = new int[fileIds.Length];
+        int acc = 0;
+        for (int fi = 0; fi < fileIds.Length; fi++)
+        {
+            baseOf[fi] = acc;
+            acc += perFile[fi].Blocks;
+        }
+
+        bool anySwap = false;
+        long bytesWritten = 0;
+        var copyBuf = new byte[(int)blockSize];
+        long done = 0;
+
+        for (int fi = 0; fi < perFile.Length; fi++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var pf = perFile[fi];
+            var desc = set.Descriptions.FirstOrDefault(d => fileIds[fi].Equals(d.FileId));
+            if (pf.Path == null || desc == null || pf.Full)
+                continue; // intact or unmatched: nothing to rebuild
+
+            string tmp = Path.Combine(Path.GetDirectoryName(pf.Path)!, "." + Path.GetFileName(pf.Path) + ".parpar.tmp");
+            try
+            {
+                await using (var outFs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                {
+                    for (int b = 0; b < pf.Blocks; b++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        long canonical = (long)b * blockSize;
+                        long writeLen = (long)blockSize;
+                        if (canonical + writeLen > (long)desc.FileLength)
+                        {
+                            writeLen = (long)desc.FileLength - canonical;
+                            if (writeLen <= 0)
+                                break;
+                        }
+                        int g = baseOf[fi] + b;
+                        if (outputsByGlobal.TryGetValue(g, out var rec))
+                        {
+                            await outFs.WriteAsync(rec.AsMemory(0, (int)writeLen), ct);
+                        }
+                        else
+                        {
+                            // Present block: copy it from the offset it was
+                            // found at (its canonical offset when not shifted).
+                            await ReadRangeZeroPaddedAsync(pf.Path, blockOffset[g], blockSize, copyBuf, ct);
+                            await outFs.WriteAsync(copyBuf.AsMemory(0, (int)writeLen), ct);
+                        }
+                        bytesWritten += writeLen;
+                        if (++done % 16 == 0)
+                            ReportProgress(progress, (int)done, totalBlocks, 85, 15, 0);
+                    }
+                }
+
+                // Verify the rebuilt file before touching the original.
+                ct.ThrowIfCancellationRequested();
+                if (!desc.HashFull.Equals(await Md5OfAsync(tmp, ct)))
+                {
+                    Log($"Repaired '{Path.GetFileName(pf.Path)}' failed its final verification; the original was left in place.");
+                    return (anySwap, bytesWritten);
+                }
+
+                string backup = pf.Path + ".1";
+                if (File.Exists(backup))
+                    File.Delete(backup);
+                File.Move(pf.Path, backup);
+                File.Move(tmp, pf.Path);
+                anySwap = true;
+                Log($"Repaired '{Path.GetFileName(pf.Path)}'; the damaged original was kept as '{Path.GetFileName(backup)}'.");
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+        return (anySwap, bytesWritten);
     }
 
     /// <summary>Map done/total work units onto a percentage range of the bar.</summary>
@@ -282,7 +441,7 @@ public sealed class Par2Repairer
         progress.Report(percent);
     }
 
-    private static string DescribeProblem((int Blocks, string? Path, bool Full, bool[] Present) f)
+    private static string DescribeProblem((int Blocks, string? Path, bool Full, bool[] Present, long[] Offsets) f)
     {
         if (f.Path == null)
             return "not found";
@@ -294,10 +453,10 @@ public sealed class Par2Repairer
 
     // ---- Matching and per-block verification ----
 
-    private async Task<(int Blocks, string? Path, bool Full, bool[] Present)> MatchAndVerifyAsync(
+    private async Task<(int Blocks, string? Path, bool Full, bool[] Present, long[] Offsets)> MatchAndVerifyAsync(
         Par2Packet desc, Par2Packet? verif, Dictionary<string, string> byName,
         Dictionary<long, List<string>> bySize, Dictionary<string, List<string>> bySuffix,
-        long blockSize, CancellationToken ct)
+        List<string> candidates, long blockSize, CancellationToken ct)
     {
         int blocks = (int)(((long)desc.FileLength + blockSize - 1) / blockSize);
         string name = desc.FileName;
@@ -331,17 +490,17 @@ public sealed class Par2Repairer
         }
 
         if (candidate == null)
-            return (blocks, null, false, new bool[blocks]);
+            return (blocks, null, false, new bool[blocks], new long[blocks]);
 
         // With exactly one candidate of the right size, accept it: the file
         // may well be damaged (a full-hash mismatch is expected in that case),
         // and the verification below decides its real state. With several,
         // the full hash picks the right one.
-        async Task<string?> PickCandidateAsync(List<string> candidates)
+        async Task<string?> PickCandidateAsync(List<string> list)
         {
-            if (candidates.Count == 1)
-                return candidates[0];
-            foreach (var f in candidates)
+            if (list.Count == 1)
+                return list[0];
+            foreach (var f in list)
             {
                 ct.ThrowIfCancellationRequested();
                 if (desc.HashFull.Equals(await Md5OfAsync(f, ct)))
@@ -352,17 +511,19 @@ public sealed class Par2Repairer
 
         var fullHash = await Md5OfAsync(candidate, ct);
         bool fullMatch = desc.HashFull.Equals(fullHash);
+        var offsets = new long[blocks];
+        for (int b = 0; b < blocks; b++)
+            offsets[b] = (long)b * blockSize;
         if (fullMatch)
         {
-            return (blocks, candidate, true, Enumerable.Repeat(true, blocks).ToArray());
+            return (blocks, candidate, true, Enumerable.Repeat(true, blocks).ToArray(), offsets);
         }
 
         // Damaged: verify block by block against the verification packet.
         var present = new bool[blocks];
         if (verif == null)
         {
-            Array.Clear(present, 0, blocks);
-            return (blocks, candidate, false, present);
+            return (blocks, candidate, false, present, offsets);
         }
 
         var buf = new byte[blockSize];
@@ -377,7 +538,108 @@ public sealed class Par2Repairer
             uint crc = Crc32.BlockCrc(buf, (int)blockSize);
             present[b] = b < verif.BlockCount && verif.Entries[b].Hash.Equals(h) && verif.Entries[b].Crc == crc;
         }
-        return (blocks, candidate, false, present);
+
+        // A mid-file deletion shifts every later block earlier in the file, so
+        // the aligned check above marks them missing even though their bytes
+        // are still in the file. Recover them with a sliding window scan over
+        // the candidate files, looking for the missing blocks' hashes at
+        // arbitrary offsets (the same technique QuickPar uses). Blocks found
+        // this way are later read back from the offset where they were found.
+        int stillMissing = 0;
+        for (int b = 0; b < blocks; b++)
+            if (!present[b])
+                stillMissing++;
+        if (stillMissing > 0)
+        {
+            int recovered = await ScanForMissingBlocksAsync(candidate, candidates, verif, present, offsets, blockSize, stillMissing, ct);
+            if (recovered > 0)
+                Log($"Found {recovered} missing block(s) at shifted offsets in the file (data deleted mid-file).");
+        }
+
+        return (blocks, candidate, false, present, offsets);
+    }
+
+    /// <summary>
+    /// Find blocks that are missing at their canonical offsets but present
+    /// somewhere else in the candidate files. A CRC-32 window the size of a
+    /// block is slid over every byte of each file (O(1) per byte); a window
+    /// whose CRC matches a missing block's stored CRC is confirmed by MD5 and
+    /// the block is recorded at that offset. Returns the number of blocks
+    /// found.
+    /// </summary>
+    private async Task<int> ScanForMissingBlocksAsync(
+        string matchedPath, List<string> candidates, Par2Packet verif,
+        bool[] present, long[] offsets, long blockSize, int stillMissing, CancellationToken ct)
+    {
+        var wanted = new Dictionary<uint, List<int>>();
+        for (int b = 0; b < present.Length; b++)
+        {
+            if (present[b] || b >= verif.BlockCount)
+                continue;
+            if (!wanted.TryGetValue(verif.Entries[b].Crc, out var list))
+                wanted[verif.Entries[b].Crc] = list = new List<int>();
+            list.Add(b);
+        }
+        if (wanted.Count == 0)
+            return 0;
+
+        // The matched file first (the shifted blocks are most likely in it),
+        // then the other candidates (a part may hold them).
+        var ordered = new List<string> { matchedPath };
+        ordered.AddRange(candidates.Where(f => !string.Equals(f, matchedPath, StringComparison.OrdinalIgnoreCase)));
+
+        int bsN = (int)blockSize;
+        var rolling = new RollingCrc32(bsN);
+        var win = new byte[bsN];
+        var chunk = new byte[81920];
+        int recovered = 0;
+
+        foreach (var file in ordered)
+        {
+            ct.ThrowIfCancellationRequested();
+            await using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+            int read = 0;
+            while (read < bsN)
+            {
+                int rn = await fs.ReadAsync(chunk, read, bsN - read, ct);
+                if (rn <= 0)
+                    break;
+                read += rn;
+            }
+            if (read < bsN)
+                continue; // shorter than one block: cannot hold any block
+            Array.Copy(chunk, 0, win, 0, bsN);
+            rolling.Start(win, bsN);
+            long winStart = 0;
+
+            int n;
+            while (recovered < stillMissing && (n = await fs.ReadAsync(chunk, 0, chunk.Length, ct)) > 0)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (wanted.TryGetValue(rolling.Crc, out var list))
+                    {
+                        foreach (int b in list)
+                        {
+                            if (!present[b] && verif.Entries[b].Hash.Equals(Md5Context.HashBytes(win)))
+                            {
+                                present[b] = true;
+                                offsets[b] = winStart;
+                                recovered++;
+                            }
+                        }
+                    }
+                    if (recovered >= stillMissing)
+                        break;
+                    byte dropped = win[0];
+                    Buffer.BlockCopy(win, 1, win, 0, bsN - 1);
+                    win[bsN - 1] = chunk[i];
+                    rolling.Slide(dropped, chunk[i]);
+                    winStart++;
+                }
+            }
+        }
+        return recovered;
     }
 
     private static Task<Md5Hash> Md5OfAsync(string path, CancellationToken ct)
@@ -387,7 +649,16 @@ public sealed class Par2Repairer
 
     private static async Task ReadBlockZeroPaddedAsync(string path, int blockNumber, long blockSize, byte[] dest, CancellationToken ct)
     {
-        long offset = (long)blockNumber * blockSize;
+        await ReadRangeZeroPaddedAsync(path, (long)blockNumber * blockSize, blockSize, dest, ct);
+    }
+
+    /// <summary>
+    /// Read up to <paramref name="blockSize"/> bytes at an arbitrary offset,
+    /// zero-padding the tail when the file ends mid-block (the last block of
+    /// a file is shorter and is hashed zero-padded).
+    /// </summary>
+    private static async Task ReadRangeZeroPaddedAsync(string path, long offset, long blockSize, byte[] dest, CancellationToken ct)
+    {
         await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
         if (offset >= fs.Length)
         {

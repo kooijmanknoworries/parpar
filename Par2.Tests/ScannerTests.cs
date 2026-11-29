@@ -20,9 +20,11 @@ public class ScannerTests : IDisposable
 
     private static void MakeFile(string dir, string name, int bytes, int seed)
     {
+        // Random (non-periodic) content, like a real download: a periodic
+        // sequence would let the shifted-block scan "find" a damaged block's
+        // bytes recurring elsewhere in the file.
         var data = new byte[bytes];
-        for (int i = 0; i < bytes; i++)
-            data[i] = (byte)((i * 31 + seed) & 0xFF);
+        new Random(seed).NextBytes(data);
         File.WriteAllBytes(Path.Combine(dir, name), data);
     }
 

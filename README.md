@@ -9,6 +9,9 @@ PAR 2.0 "virtually" splits source files into equal-sized slices (blocks) and
 stores Reed-Solomon recovery data for them, so:
 
 * damaged files can be **repaired** (not just reconstructed);
+* files with a **missing chunk in the middle** are repaired too (the intact
+  blocks after the gap are found at their shifted offsets and the file is
+  reassembled);
 * recovery file size is independent of source file size;
 * damaged PAR files still contribute their intact recovery blocks;
 * up to 32768 files can be protected, with no need to pre-split large files.
@@ -138,6 +141,17 @@ repeated work.
   name, then by that name plus a numeric suffix (of the right size), then by
   an unambiguous size match. The file is always still checked block by
   block, so a wrong file is never mistaken for a source.
+* **A missing chunk in the middle of a file is repaired.** If bytes are
+  deleted (or inserted) somewhere inside a source file, every block after the
+  gap sits at the wrong offset, so a plain position-by-position check reports
+  far more damage than is real. The repairer slides a block-sized window over
+  the whole file (a rolling CRC-32, O(1) per byte, confirmed by MD5 — the same
+  technique QuickPar uses), recovers the shifted blocks, reconstructs only the
+  truly missing ones, and reassembles the file with every block at its
+  canonical offset. The rebuilt file is verified against the set's stored
+  full-file MD5 *before* it replaces the original; the damaged original is
+  kept as `<name>.1`. A set that was previously "unrepairable" (more apparent
+  missing blocks than recovery blocks) is often repairable this way.
 
 ## Compatibility
 

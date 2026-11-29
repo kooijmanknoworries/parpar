@@ -7,7 +7,7 @@ namespace Par2.Core;
 /// </summary>
 public static class Crc32
 {
-    private static readonly uint[] Table = BuildTable(0xEDB88320);
+    internal static readonly uint[] Table = BuildTable(0xEDB88320);
 
     public static uint Update(uint crc, ReadOnlySpan<byte> data)
     {
@@ -57,4 +57,62 @@ public static class Crc32
         }
         return table;
     }
+}
+
+/// <summary>
+/// Sliding CRC-32 over a fixed-size window, so every window position of a
+/// large file can be checksummed in O(1) per byte. Used to locate source
+/// blocks that sit at a different offset than their canonical position (a
+/// mid-file deletion shifts every later block earlier in the file).
+///
+/// The sliding is exact because CRC-32's byte update is affine:
+///     F(s, b) = (s &gt;&gt; 8) ^ Table[s ^ b] = T0(s) ^ Table[b],
+/// where T0(s) = (s &gt;&gt; 8) ^ Table[s &amp; 0xFF] shifts a state one byte.
+/// Dropping the first byte of an N-byte window and taking in one at the end:
+///     state' = T0(state) ^ T^N(Table[drop]) ^ Table[in] ^ C,
+///     C      = T^N(0xFFFFFFFF) ^ T^(N+1)(0xFFFFFFFF).
+/// </summary>
+public sealed class RollingCrc32
+{
+    private readonly uint[] _out = new uint[256]; // T^N(Table[b])
+    private readonly uint _c;                     // T^N(0xFFFFFFFF) ^ T^(N+1)(0xFFFFFFFF)
+
+    /// <summary>The internal (un-finalized) CRC state of the current window.</summary>
+    public uint State { get; private set; }
+
+    public RollingCrc32(int windowSize)
+    {
+        uint t;
+        for (int b = 0; b < 256; b++)
+        {
+            t = Crc32.Table[b];
+            for (int i = 0; i < windowSize; i++)
+                t = (t >> 8) ^ Crc32.Table[t & 0xFF];
+            _out[b] = t;
+        }
+        t = 0xFFFFFFFF;
+        for (int i = 0; i < windowSize; i++)
+            t = (t >> 8) ^ Crc32.Table[t & 0xFF];
+        uint t0 = t;
+        t = (t >> 8) ^ Crc32.Table[t & 0xFF];
+        _c = t0 ^ t;
+    }
+
+    /// <summary>Start the scan at the first window of <paramref name="data"/>.</summary>
+    public void Start(byte[] data, int windowSize)
+    {
+        State = Crc32.Update(0xFFFFFFFF, data.AsSpan(0, windowSize));
+    }
+
+    /// <summary>
+    /// Slide the window one byte forward, dropping <paramref name="drop"/> and
+    /// taking in <paramref name="incoming"/>.
+    /// </summary>
+    public void Slide(byte drop, byte incoming)
+    {
+        State = ((State >> 8) ^ Crc32.Table[State & 0xFF]) ^ _out[drop] ^ Crc32.Table[incoming] ^ _c;
+    }
+
+    /// <summary>The standard CRC-32 (final-xored) of the current window.</summary>
+    public uint Crc => State ^ 0xFFFFFFFF;
 }
