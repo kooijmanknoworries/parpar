@@ -31,10 +31,16 @@ stores Reed-Solomon recovery data for them, so:
   files and the recovery-file scheme, then *Create recovery volumes*.
 * **Verify & Repair** – choose a `.par2` file and click *Verify only* or
   *Verify & repair*; the report lists the state of every source file.
-* **Monitor** – set a **watched directory** plus the scan interval and the
-  minimum percentage of recovery data required, then *Start monitor*. The
-  app scans the folder and starts a repair automatically as soon as a
-  recovery set has enough recovery data, logging each action.
+* **Monitor** – set a **watched directory** plus the scan interval, then
+  *Start monitor*. The app scans the folder and starts a repair
+  automatically as soon as a recovery set has enough recovery data,
+  logging each action (including repairs and the deletion of the set's
+  `.par2` files after a successful verify/repair).
+
+  The **Activity** log is scrollable with newest lines at the bottom.
+  *Follow new lines (auto-scroll)* is on by default; scrolling up pauses
+  the follow, and the *Scroll to newest* button returns to the latest
+  lines and re-enables following.
 
 Settings are remembered between runs in
 `%APPDATA%\ParPar\settings.json`.
@@ -101,20 +107,37 @@ files.
 repair automatically as soon as a set has enough recovery data, e.g.:
 
 ```
-par2 monitor -t5 -p100 "D:\downloads"
+par2 monitor -t5 "D:\downloads"
 ```
 
 * `-t<seconds>` – scan interval (default 5).
-* `-p<percent>` – minimum percentage of the set's recovery blocks that must
-  be present before repair is attempted (default 100). The expected count is
-  the highest recovery exponent seen plus one, so it grows as more recovery
-  files arrive; this is what makes "start repair when there are enough PAR
-  recovery files" work for sets that are still downloading.
+* `-k` – keep the set's `.par2` files after a successful repair (by default
+  they are deleted once the set is verified or repaired).
 
-A set is only re-processed when something relevant changes (more recovery
-data arrives, or one of the set's own data files appears, changes, or is
+There is no percentage threshold: the expected recovery count is the highest
+recovery exponent seen plus one, so it grows as more recovery files arrive.
+A set that is still incomplete is logged ("not enough recovery blocks") and
+the monitor moves on to the next set, revisiting it on later scans. A set is
+only re-processed when something relevant changes (more recovery data
+arrives, or one of the set's own data files appears, changes, or is
 re-damaged), so intact or permanently unrecoverable sets do not cause
 repeated work.
+
+## Dealing with real-world messiness
+
+* **Damaged recovery volumes are salvaged.** If a `.par2` file is damaged
+  (a bad slice from the download, a hash mismatch in one of its packets),
+  the tool does not discard the whole file: it reports the damaged
+  packet(s) and keeps scanning, so every intact packet in the volume still
+  contributes its recovery block. This matches QuickPar's behaviour and is
+  what makes a set repairable when one or several of its recovery volumes
+  are damaged.
+* **Renamed download parts are recognised.** Downloaders often rename the
+  parts of a split archive: a set that expects `movie.7z.001` may find
+  `movie.7z.001.1` (or `movie.7z.001.2`, …) on disk. A file is matched by
+  name, then by that name plus a numeric suffix (of the right size), then by
+  an unambiguous size match. The file is always still checked block by
+  block, so a wrong file is never mistaken for a source.
 
 ## Compatibility
 

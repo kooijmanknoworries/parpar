@@ -64,6 +64,13 @@ public sealed class Par2Repairer
         // Candidate data files (everything in baseDirectory that is not a par2).
         var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var bySize = new Dictionary<long, List<string>>();
+        // Downloaders and file managers often rename the parts of a split
+        // archive: "movie.7z.001" may arrive as "movie.7z.001.1" (or the whole
+        // single-file archive as "movie.7z.1"). Expected name + a separator +
+        // any numeric suffix is tried as a last resort; a candidate this way
+        // must still prove itself against the set's block hashes, so a wrong
+        // file is never matched.
+        var bySuffix = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(baseDirectory))
         {
             foreach (var f in Directory.EnumerateFiles(baseDirectory))
@@ -73,10 +80,18 @@ public sealed class Par2Repairer
                 var info = new FileInfo(f);
                 if (!info.Exists)
                     continue;
-                byName[Path.GetFileName(f)] = f;
+                byName[info.Name] = f;
                 if (!bySize.TryGetValue(info.Length, out var list))
                     bySize[info.Length] = list = new List<string>();
                 list.Add(f);
+                int dot = info.Name.LastIndexOf('.');
+                if (dot > 0 && int.TryParse(info.Name[(dot + 1)..], out _))
+                {
+                    string stem = info.Name[..dot];
+                    if (!bySuffix.TryGetValue(stem, out var suff))
+                        bySuffix[stem] = suff = new List<string>();
+                    suff.Add(f);
+                }
             }
         }
 
@@ -95,7 +110,7 @@ public sealed class Par2Repairer
                 continue;
             }
             var verif = set.Verifications.FirstOrDefault(v => desc.FileId.Equals(v.FileId));
-            var matched = await MatchAndVerifyAsync(desc, verif, byName, bySize, blockSize, ct);
+            var matched = await MatchAndVerifyAsync(desc, verif, byName, bySize, bySuffix, blockSize, ct);
             perFile[fi] = matched;
             int missing = matched.Present.Count(p => !p);
             reports.Add(new FileReport(desc.FileName, matched.Path, matched.Blocks, missing, DescribeProblem(matched)));
@@ -281,31 +296,59 @@ public sealed class Par2Repairer
 
     private async Task<(int Blocks, string? Path, bool Full, bool[] Present)> MatchAndVerifyAsync(
         Par2Packet desc, Par2Packet? verif, Dictionary<string, string> byName,
-        Dictionary<long, List<string>> bySize, long blockSize, CancellationToken ct)
+        Dictionary<long, List<string>> bySize, Dictionary<string, List<string>> bySuffix,
+        long blockSize, CancellationToken ct)
     {
         int blocks = (int)(((long)desc.FileLength + blockSize - 1) / blockSize);
         string name = desc.FileName;
 
+        // Candidate selection, most specific first (the same strategy
+        // QuickPar/par2cmdline use):
+        //  1. exact file name;
+        //  2. the expected name with a numeric suffix (renamed download part,
+        //     e.g. "movie.7z.001" arrived as "movie.7z.001.1");
+        //  3. any file of exactly the expected size.
+        // A single candidate of the right size is accepted even when its full
+        // hash does not match (the file may be damaged — block verification
+        // below decides the real state). With several size-matching files the
+        // full hash is used to pick the right one.
         string? candidate = null;
         if (byName.TryGetValue(name, out var named))
-            candidate = named;
-        else if (bySize.TryGetValue((long)desc.FileLength, out var sized) && sized.Count > 0)
         {
-            // Same size: check full hash to confirm it is the right file.
-            foreach (var f in sized)
-            {
-                ct.ThrowIfCancellationRequested();
-                var h = await Md5OfAsync(f, ct);
-                if (desc.HashFull.Equals(h))
-                {
-                    candidate = f;
-                    break;
-                }
-            }
+            candidate = named;
+        }
+        else if (bySuffix.TryGetValue(name, out var suffixed))
+        {
+            var sized = new List<string>();
+            foreach (var f in suffixed)
+                if (new FileInfo(f).Length == (long)desc.FileLength)
+                    sized.Add(f);
+            candidate = await PickCandidateAsync(sized);
+        }
+        else if (bySize.TryGetValue((long)desc.FileLength, out var sizedFiles) && sizedFiles.Count > 0)
+        {
+            candidate = await PickCandidateAsync(sizedFiles);
         }
 
         if (candidate == null)
             return (blocks, null, false, new bool[blocks]);
+
+        // With exactly one candidate of the right size, accept it: the file
+        // may well be damaged (a full-hash mismatch is expected in that case),
+        // and the verification below decides its real state. With several,
+        // the full hash picks the right one.
+        async Task<string?> PickCandidateAsync(List<string> candidates)
+        {
+            if (candidates.Count == 1)
+                return candidates[0];
+            foreach (var f in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (desc.HashFull.Equals(await Md5OfAsync(f, ct)))
+                    return f;
+            }
+            return null;
+        }
 
         var fullHash = await Md5OfAsync(candidate, ct);
         bool fullMatch = desc.HashFull.Equals(fullHash);

@@ -163,7 +163,36 @@
                             </StackPanel>
                         </GroupBox>
                         <GroupBox Header="Activity (newest at the bottom)" Padding="8">
-                            <ListBox x:Name="MonList" Height="240" HorizontalContentAlignment="Stretch" />
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                    <CheckBox x:Name="MonFollowCheck" Content="Follow new lines (auto-scroll)" IsChecked="True" VerticalContentAlignment="Center" Click="MonFollowClick" />
+                                    <Button x:Name="MonJumpBtn" Content="Scroll to newest" Margin="12,0,0,0" Padding="8,1" Click="MonJumpClick" />
+                                </StackPanel>
+                                <ListView x:Name="MonList" Height="240" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                          SelectionMode="Single" BorderThickness="1" BorderBrush="#C8D2DC">
+                                    <ListView.ItemContainerStyle>
+                                        <Style TargetType="ListViewItem">
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                            <Setter Property="Template">
+                                                <Setter.Value>
+                                                    <ControlTemplate TargetType="ListViewItem">
+                                                        <ContentPresenter Margin="2,1,4,1" />
+                                                    </ControlTemplate>
+                                                </Setter.Value>
+                                            </Setter>
+                                        </Style>
+                                    </ListView.ItemContainerStyle>
+                                    <ListView.View>
+                                        <GridView>
+                                            <GridViewColumn Width="1180">
+                                                <GridViewColumn.Header>
+                                                    <TextBlock Text="" Height="1" />
+                                                </GridViewColumn.Header>
+                                            </GridViewColumn>
+                                        </GridView>
+                                    </ListView.View>
+                                </ListView>
+                            </StackPanel>
                         </GroupBox>
                     </StackPanel>
                 </ScrollViewer>

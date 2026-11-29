@@ -1,6 +1,8 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using Microsoft.Win32;
 using Par2.Core;
 
@@ -13,11 +15,22 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _cts;
     private Par2Monitor? _monitor;
 
+    private ScrollViewer? _monScroll;
+    private bool _followNew = true;
+
     public MainWindow()
     {
         InitializeComponent();
         _settings = AppSettings.Load();
         Loaded += OnLoaded;
+        MonList.Loaded += OnMonListLoaded;
+    }
+
+    private void OnMonListLoaded(object sender, RoutedEventArgs e)
+    {
+        _monScroll = (ScrollViewer)MonList.Template.FindName("PART_ScrollViewer", MonList);
+        if (_monScroll != null)
+            _monScroll.ScrollChanged += OnMonScrollChanged;
     }
 
     // ---- lifecycle ----
@@ -381,12 +394,61 @@ public partial class MainWindow : Window
         AddMonitorLog($"Started monitoring '{dir}' every {interval}s.");
     }
 
-    /// <summary>Append a line to the activity log and keep the newest line visible.</summary>
+    /// <summary>
+    /// Append a line to the activity log. While "follow" is on the view stays
+    /// on the newest line; if the user has scrolled up, follow turns off so
+    /// they can read the history at their own pace.
+    /// </summary>
     private void AddMonitorLog(string message)
     {
         MonList.Items.Add($"[{DateTime.Now:HH:mm:ss}] {message}");
-        MonList.ScrollIntoView(MonList.Items[MonList.Items.Count - 1]);
-        MonList.SelectedItem = MonList.Items[MonList.Items.Count - 1];
+        if (!_followNew)
+            return;
+        var sv = _monScroll;
+        if (sv == null)
+            return;
+        double bottom = sv.ScrollableHeight;
+        if (sv.VerticalOffset < bottom - 2)
+        {
+            // The user scrolled up; stop following until they jump back down.
+            _followNew = false;
+            MonFollowCheck.IsChecked = false;
+        }
+        sv.ScrollToBottom();
+    }
+
+    private void OnMonScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        var sv = _monScroll;
+        if (sv == null)
+            return;
+        // Scrolled back to the bottom (by any means: wheel, drag, keys):
+        // resume following new lines automatically.
+        if (sv.ScrollableHeight > 0 && sv.VerticalOffset >= sv.ScrollableHeight - 2)
+        {
+            _followNew = true;
+            MonFollowCheck.IsChecked = true;
+        }
+    }
+
+    private void MonJumpClick(object sender, RoutedEventArgs e)
+    {
+        _followNew = true;
+        MonFollowCheck.IsChecked = true;
+        _monScroll?.ScrollToBottom();
+    }
+
+    private void MonFollowClick(object sender, RoutedEventArgs e)
+    {
+        if (MonFollowCheck.IsChecked == true)
+        {
+            _followNew = true;
+            _monScroll?.ScrollToBottom();
+        }
+        else
+        {
+            _followNew = false;
+        }
     }
 
     private void MonStopClick(object sender, RoutedEventArgs e)

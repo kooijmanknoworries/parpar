@@ -87,26 +87,35 @@ public sealed class RecoverySet
 ///
 /// Files are streamed in small chunks, so scanning a directory with many
 /// large recovery volumes uses only a few megabytes of memory, no matter how
-/// much recovery data is on disk. Damaged packets (bad hash) end the scan of
-/// their file, so partially damaged volume files still contribute their
-/// intact recovery blocks. Files that cannot be read as PAR 2.0 data at all
-/// are reported per file with a reason, so a watched directory never sits
-/// completely silent.
+/// much recovery data is on disk. A damaged packet in the middle of a volume
+/// does not end the scan: the scanner jumps to the next packet header and
+/// keeps collecting the intact packets that follow the damage, so a volume
+/// with one corrupted slice still contributes its remaining blocks (the same
+/// behaviour as QuickPar/par2cmdline). Files that cannot be read as PAR 2.0
+/// data at all are reported per file with a reason, so a watched directory
+/// never sits completely silent.
 /// </summary>
 public static class Par2Scanner
 {
     /// <summary>One .par2 file that could not be used, with the reason.</summary>
     public sealed record UnreadableFile(string Path, string Reason);
 
+    /// <summary>
+    /// A .par2 file with damage in it: the file was still used (its intact
+    /// packets were collected), but some data could not be read.
+    /// </summary>
+    public sealed record DamagedFile(string Path, string Reason);
+
     /// <summary>Result of a directory scan: the usable sets and the skipped files.</summary>
-    public sealed record ScanResult(List<RecoverySet> Sets, List<UnreadableFile> Unreadable);
+    public sealed record ScanResult(List<RecoverySet> Sets, List<UnreadableFile> Unreadable, List<DamagedFile> Damaged);
 
     public static ScanResult ScanDirectory(string directory)
     {
         var sets = new Dictionary<string, RecoverySet>();
         var unreadable = new List<UnreadableFile>();
+        var damaged = new List<DamagedFile>();
         if (!Directory.Exists(directory))
-            return new ScanResult(new List<RecoverySet>(), unreadable);
+            return new ScanResult(new List<RecoverySet>(), unreadable, damaged);
 
         string[] parFiles;
         try
@@ -118,11 +127,11 @@ public static class Par2Scanner
         }
         catch
         {
-            return new ScanResult(new List<RecoverySet>(), unreadable);
+            return new ScanResult(new List<RecoverySet>(), unreadable, damaged);
         }
 
         foreach (string file in parFiles)
-            ScanFile(file, sets, unreadable);
+            ScanFile(file, sets, unreadable, damaged);
 
         // Expected recovery block count = highest recovery exponent seen + 1.
         foreach (var set in sets.Values)
@@ -131,14 +140,15 @@ public static class Par2Scanner
 
         return new ScanResult(
             sets.Values.Where(s => s.HasMain || s.Recovery.Count > 0).ToList(),
-            unreadable);
+            unreadable,
+            damaged);
     }
 
     /// <summary>
     /// Stream one .par2 file and fold its packets into <paramref name="sets"/>.
     /// Keeps only metadata and recovery block locations, never the block bytes.
     /// </summary>
-    private static void ScanFile(string path, Dictionary<string, RecoverySet> sets, List<UnreadableFile> unreadable)
+    private static void ScanFile(string path, Dictionary<string, RecoverySet> sets, List<UnreadableFile> unreadable, List<DamagedFile> damaged)
     {
         FileStream? fs;
         try
@@ -152,7 +162,7 @@ public static class Par2Scanner
         }
         try
         {
-            ScanFileCore(fs, path, sets, unreadable);
+            ScanFileCore(fs, path, sets, unreadable, damaged);
         }
         finally
         {
@@ -160,7 +170,7 @@ public static class Par2Scanner
         }
     }
 
-    private static void ScanFileCore(FileStream fs, string path, Dictionary<string, RecoverySet> sets, List<UnreadableFile> unreadable)
+    private static void ScanFileCore(FileStream fs, string path, Dictionary<string, RecoverySet> sets, List<UnreadableFile> unreadable, List<DamagedFile> damaged)
     {
 
         // The first packet must start at offset 0 and carry the standard PAR 2
@@ -173,43 +183,43 @@ public static class Par2Scanner
             return;
         }
 
-        // If the file grows while we are scanning it, it is almost certainly
-        // still being written (a downloader in progress). That is normal and
-        // expected while monitoring: the intact blocks read so far are kept,
-        // and the file will be complete on a later scan. The message below is
-        // deliberately independent of the offset so it is not re-announced on
-        // every scan while the download proceeds.
-        void NoteFail(long offset, string reason)
+        // A damaged packet does not end the scan of its file: the damage is
+        // noted and the scan continues from the next packet header, so the
+        // intact packets that follow a corrupted slice are still collected
+        // (the same behaviour as QuickPar/par2cmdline). Every collected packet
+        // is hash-verified, so only intact data ever reaches the repairer. If
+        // the file grows while scanning it is still being written (a
+        // downloader in progress): normal while monitoring, and the message is
+        // deliberately offset-independent so it is not re-noted on every scan.
+        void NoteDamage(long offset, string reason)
         {
             if (fs.Length != length)
             {
-                unreadable.Add(new UnreadableFile(path, "still being written (file grew while scanning); will retry on a later scan"));
+                damaged.Add(new DamagedFile(path, "still being written (file grew while scanning); will retry on a later scan"));
             }
             else
             {
-                unreadable.Add(new UnreadableFile(path, $"{reason} at offset {offset}"));
+                damaged.Add(new DamagedFile(path, $"{reason} at offset {offset}"));
             }
         }
 
         string setId = "";
         long offset = 0;
+        int badSkipped = 0;
         while (offset + Par2Format.HeaderSize <= fs.Length)
         {
+            long badAt = offset;
             var header = new byte[Par2Format.HeaderSize];
             if (!ReadExact(fs, header, header.Length))
-            {
-                NoteFail(offset, "could not read full packet header");
-                return;
-            }
+                break; // file shrank while scanning
+
             if (!Par2Packet.TryParseHeader(header, (ulong)(fs.Length - offset), out var kind, out ulong packetLength))
             {
-                bool magicOk = true;
-                for (int i = 0; i < 8; i++)
-                    if (header[i] != Par2Format.Magic[i]) { magicOk = false; break; }
-                NoteFail(offset, magicOk
-                    ? "damaged or truncated packet"
-                    : "packet not recognisable");
-                return;
+                if (!SkipToNextMagic(fs, offset, out offset))
+                    break;
+                if (++badSkipped <= 3)
+                    NoteDamage(badAt, "damaged or unrecognisable packet");
+                continue;
             }
 
             // Verify the packet hash (covers setid, type, and body) while
@@ -225,22 +235,19 @@ public static class Par2Scanner
             {
                 var exp4 = new byte[4];
                 if (body < 4 || !ReadExact(fs, exp4, 4))
-                {
-                    NoteFail(offset, "truncated recovery packet");
-                    return;
-                }
+                    break;
                 int exponent = BitConverter.ToInt32(exp4, 0);
                 if (exponent < 0)
                 {
-                    NoteFail(offset, "invalid recovery exponent");
-                    return;
+                    if (!SkipToNextMagic(fs, offset, out offset))
+                        break;
+                    if (++badSkipped <= 3)
+                        NoteDamage(badAt, "invalid recovery exponent");
+                    continue;
                 }
                 ctx.Update(exp4);
                 if (!HashAndSkip(fs, ctx, body - 4))
-                {
-                    NoteFail(offset, "truncated recovery packet");
-                    return;
-                }
+                    break;
                 blockRef = new RecoveryBlockRef(exponent, path, offset + Par2Format.HeaderSize + 4, (int)(packetLength - Par2Format.HeaderSize - 4));
             }
             else
@@ -250,10 +257,7 @@ public static class Par2Scanner
                 // complete packet.
                 var rest = new byte[(int)body];
                 if (!ReadExact(fs, rest, rest.Length))
-                {
-                    NoteFail(offset, "truncated packet");
-                    return;
-                }
+                    break;
                 ctx.Update(rest);
                 var full = new byte[(int)packetLength];
                 Buffer.BlockCopy(header, 0, full, 0, Par2Format.HeaderSize);
@@ -261,8 +265,11 @@ public static class Par2Scanner
                 packet = Par2Packet.TryParse(full, 0, full.Length);
                 if (packet == null)
                 {
-                    NoteFail(offset, "damaged packet");
-                    return;
+                    if (!SkipToNextMagic(fs, offset, out offset))
+                        break;
+                    if (++badSkipped <= 3)
+                        NoteDamage(badAt, "damaged packet");
+                    continue;
                 }
             }
 
@@ -270,8 +277,11 @@ public static class Par2Scanner
             var stored = new Md5Hash(header[Par2Format.HashOffset..(Par2Format.HashOffset + 16)]);
             if (!expected.Equals(stored))
             {
-                NoteFail(offset, "packet hash mismatch");
-                return;
+                if (!SkipToNextMagic(fs, offset, out offset))
+                    break;
+                if (++badSkipped <= 3)
+                    NoteDamage(badAt, "packet hash mismatch");
+                continue;
             }
 
             offset += (int)packetLength;
@@ -340,6 +350,76 @@ public static class Par2Scanner
         if (!set.Files.Contains(path))
             set.Files.Add(path);
         fold(set);
+    }
+
+    /// <summary>
+    /// Skip forward from <paramref name="at"/> to the next offset that starts
+    /// with the PAR 2 packet magic, so scanning can continue after a damaged
+    /// region. The window is capped at one block: a region of that size or
+    /// larger with no packet start in it is not a damaged packet but the end
+    /// of real data (a file that was truncated or misidentified), and
+    /// scanning on would mean looking for a needle in megabytes of noise.
+    /// Returns false when no next packet start is found.
+    /// </summary>
+    private static bool SkipToNextMagic(FileStream fs, long at, out long nextOffset)
+    {
+        nextOffset = at;
+        long end = Math.Min(fs.Length, at + (1 << 20) - Par2Format.HeaderSize);
+        // The stream may be positioned anywhere (the damaged packet's body
+        // was already consumed while hashing); the search must start at `at`.
+        fs.Position = at + 1;
+        long pos = at + 1;
+        var buf = new byte[65536];
+        byte[]? prev = null;
+        while (pos < end)
+        {
+            int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, end - pos));
+            if (n <= 0)
+                return false;
+            long chunkStart = pos;
+            pos += n;
+            // Overlap: a magic could straddle the previous chunk and this one.
+            if (prev != null)
+            {
+                long prevLimit = Math.Min(chunkStart + 64 - 8, end - 8);
+                for (long j = chunkStart + 64 - 8; j < prevLimit; j++)
+                {
+                    long idx = j - chunkStart;
+                    if (idx < 0 || idx + 8 > prev.Length)
+                        continue;
+                    if (MagicAt(prev, idx))
+                    {
+                        nextOffset = j;
+                        fs.Position = j;
+                        return true;
+                    }
+                }
+            }
+            long limit = Math.Min(chunkStart + n, end - 8);
+            for (long j = chunkStart; j < limit; j++)
+            {
+                long idx = j - chunkStart;
+                if (idx + 8 > n)
+                    break;
+                if (MagicAt(buf, idx))
+                {
+                    nextOffset = j;
+                    fs.Position = j;
+                    return true;
+                }
+            }
+            prev = new byte[n];
+            Buffer.BlockCopy(buf, 0, prev, 0, n);
+        }
+        return false;
+    }
+
+    private static bool MagicAt(byte[] b, long i)
+    {
+        for (int k = 0; k < 8; k++)
+            if (b[i + k] != Par2Format.Magic[k])
+                return false;
+        return true;
     }
 
     private static bool HashAndSkip(FileStream fs, Md5Context ctx, long remaining)

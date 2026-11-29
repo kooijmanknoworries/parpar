@@ -56,6 +56,9 @@ public sealed class Par2Monitor
         public bool Attempted;
         public string? Fingerprint;
         public string? Announced;
+        // Name -> last write time of each file as it was when we last
+        // verified it, so our own repair writes do not count as a change.
+        public Dictionary<string, DateTime> Verified = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private readonly string _directory;
@@ -118,6 +121,26 @@ public sealed class Par2Monitor
                 _opt.Report($"'{key}' is not a usable PAR 2 file: {bad.Reason}");
             }
         }
+        // One stable summary per damaged volume (the scanner reports a line
+        // per damaged packet; the volume stays damaged between scans, so the
+        // summary must not depend on packet offsets or it would re-announce).
+        foreach (var bad in scan.Damaged
+                     .GroupBy(x => Path.GetFileName(x.Path), StringComparer.OrdinalIgnoreCase))
+        {
+            int count = bad.Count();
+            string first = bad.First().Reason;
+            string detail = first.IndexOf("at offset", StringComparison.Ordinal) >= 0
+                ? first[..first.IndexOf("at offset", StringComparison.Ordinal)]
+                : first;
+            string reason = count > 1 ? $"{count} damaged packet(s) ({detail})" : detail;
+            var key = bad.Key;
+            var st = GetFileState(key);
+            if (st.Announced != reason)
+            {
+                st.Announced = reason;
+                _opt.Report($"'{key}' has damaged data but was still used: {reason}");
+            }
+        }
 
         foreach (var set in scan.Sets)
         {
@@ -145,8 +168,13 @@ public sealed class Par2Monitor
 
     private void AnnounceScanSummary(Par2Scanner.ScanResult scan)
     {
-        int parFiles = scan.Sets.SelectMany(s => s.Files).Distinct(StringComparer.OrdinalIgnoreCase).Count()
-                         + scan.Unreadable.Count;
+        // A damaged volume counts once: it is both in its set's files and in
+        // the damaged list.
+        var inSets = new HashSet<string>(
+            scan.Sets.SelectMany(s => s.Files), StringComparer.OrdinalIgnoreCase);
+        int parFiles = inSets.Count
+            + scan.Unreadable.Count(u => !inSets.Contains(u.Path))
+            + scan.Damaged.Count(u => !inSets.Contains(u.Path));
 
         int ready = 0, noMain = 0, noRecovery = 0;
         foreach (var set in scan.Sets)
@@ -212,7 +240,7 @@ public sealed class Par2Monitor
         // (recovery blocks arrived, a source file was modified, ...). A set
         // that still needs repair is simply revisited on the next scan where
         // its state changed; the monitor never waits on it.
-        string fingerprint = ComputeFingerprint(set);
+        string fingerprint = ComputeFingerprint(set, state);
         if (state.Attempted && state.Fingerprint == fingerprint)
             return;
 
@@ -246,6 +274,8 @@ public sealed class Par2Monitor
         {
             case RepairStatus.Ok:
                 _opt.Report($"set {ShortId(set.SetId)}: all {report.SourceFileCount} file(s) verified OK");
+                RememberVerified(state, report);
+                state.Fingerprint = ComputeFingerprint(set, state);
                 MaybeRemoveParFiles(set, state, verified: true);
                 break;
             case RepairStatus.Repaired:
@@ -253,10 +283,12 @@ public sealed class Par2Monitor
                     if (f.Problem != "ok")
                         _opt.Report($"set {ShortId(set.SetId)}: repaired '{f.Name}' ({f.Problem})");
                 _opt.Report($"set {ShortId(set.SetId)}: {report.Message}");
+                RememberVerified(state, report);
+                state.Fingerprint = ComputeFingerprint(set, state);
                 MaybeRemoveParFiles(set, state, verified: false);
                 break;
             case RepairStatus.NotEnoughRecovery:
-                _opt.Report($"set {ShortId(set.SetId)}: not enough recovery blocks yet ({report.RecoveryBlocksAvailable} available, {report.MissingBlocks} missing); moving on and waiting for more .par2 files");
+                _opt.Report($"set {ShortId(set.SetId)}: not enough recovery blocks yet ({report.RecoveryBlocksAvailable} of {set.RecoveryBlockCount} available, {report.MissingBlocks} source block(s) missing); moving on and waiting for more .par2 files");
                 break;
             case RepairStatus.NoFiles:
                 _opt.Report($"set {ShortId(set.SetId)}: {report.Message}");
@@ -297,20 +329,38 @@ public sealed class Par2Monitor
 
     // A fingerprint of the things that could affect the outcome of a repair:
     // the available/expected recovery counts and, for each file in the set,
-    // the size and last write time of the file that would be matched (by name,
-    // or by size). Unrelated files (such as this tool's own log) are
-    // deliberately excluded so that ordinary logging does not cause the set to
-    // be re-processed on every scan.
-    private string ComputeFingerprint(RecoverySet set)
+    // the identity (size, and last write time) of the file the repairer would
+    // match — using the same matching order as the repairer (name, then a
+    // numeric-suffix twin of the right size, then a single same-size file).
+    // Unrelated files (such as this tool's own log) are deliberately excluded
+    // so that ordinary logging does not cause the set to be re-processed.
+    //
+    // A file whose last write time is one we verified ourselves (recorded in
+    // state.Verified after a successful repair/verify) counts as unchanged,
+    // even though the repair itself rewrote it; a re-downloaded file gets a
+    // new write time and is therefore re-examined.
+    private string ComputeFingerprint(RecoverySet set, SetState state)
     {
         var sb = new StringBuilder();
         sb.Append(set.Recovery.Count).Append(':').Append(set.RecoveryBlockCount).Append(':');
+        // Which recovery exponents are still missing (a volume with a damaged
+        // packet in it contributes only some of its blocks, and the set stays
+        // waiting for the rest). Including them in the fingerprint keeps the
+        // set from being re-processed on every scan while nothing changes.
+        if (set.RecoveryBlockCount > set.Recovery.Count)
+        {
+            for (int e = 0; e < set.RecoveryBlockCount; e++)
+                if (!set.Recovery.ContainsKey(e))
+                    sb.Append(e).Append(',');
+            sb.Append('|');
+        }
         try
         {
             if (Directory.Exists(_directory))
             {
                 var byName = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
                 var bySize = new Dictionary<long, List<FileInfo>>();
+                var bySuffix = new Dictionary<string, List<FileInfo>>(StringComparer.OrdinalIgnoreCase);
                 foreach (string f in Directory.EnumerateFiles(_directory))
                 {
                     if (f.EndsWith(".par2", StringComparison.OrdinalIgnoreCase))
@@ -322,6 +372,25 @@ public sealed class Par2Monitor
                     if (!bySize.TryGetValue(info.Length, out var list))
                         bySize[info.Length] = list = new List<FileInfo>();
                     list.Add(info);
+                    int dot = info.Name.LastIndexOf('.');
+                    if (dot > 0 && int.TryParse(info.Name[(dot + 1)..], out _))
+                    {
+                        string stem = info.Name[..dot];
+                        if (!bySuffix.TryGetValue(stem, out var suff))
+                            bySuffix[stem] = suff = new List<FileInfo>();
+                        suff.Add(info);
+                    }
+                }
+
+                void FilePart(FileInfo? fi)
+                {
+                    if (fi == null)
+                    {
+                        sb.Append('-');
+                        return;
+                    }
+                    bool known = state.Verified.TryGetValue(fi.Name, out var seen) && seen == fi.LastWriteTimeUtc;
+                    sb.Append(fi.Length).Append(known ? 'g' : 'c');
                 }
 
                 foreach (var desc in set.Descriptions.OrderBy(d => d.FileName, StringComparer.Ordinal))
@@ -329,19 +398,23 @@ public sealed class Par2Monitor
                     sb.Append(desc.FileName).Append('#');
                     if (byName.TryGetValue(desc.FileName, out var named))
                     {
-                        sb.Append(named.Length).Append(',').Append(named.LastWriteTimeUtc.Ticks).Append(';');
+                        FilePart(named);
+                    }
+                    else if (bySuffix.TryGetValue(desc.FileName, out var suff))
+                    {
+                        FilePart(suff.FirstOrDefault(fi => fi.Length == (long)desc.FileLength));
                     }
                     else if (bySize.TryGetValue((long)desc.FileLength, out var sized))
                     {
-                        sb.Append('{');
-                        foreach (var fi in sized.OrderBy(x => x.Name, StringComparer.Ordinal))
-                            sb.Append(fi.Name).Append(fi.Length).Append(fi.LastWriteTimeUtc.Ticks).Append(',');
-                        sb.Append("};");
+                        FilePart(sized.Count == 1 ? sized[0] : null);
+                        if (sized.Count > 1)
+                            sb.Append('!').Append(sized.Count);
                     }
                     else
                     {
-                        sb.Append('-');
+                        FilePart(null);
                     }
+                    sb.Append(';');
                 }
 
                 // The presence of the set's own .par2 files matters: a set
@@ -356,5 +429,24 @@ public sealed class Par2Monitor
             // ignore transient directory errors
         }
         return sb.ToString();
+    }
+
+    // Record the state of the files as we just verified them, so our own
+    // repair writes do not look like a change on the next scan.
+    private void RememberVerified(SetState state, RepairReport report)
+    {
+        foreach (var f in report.Files)
+        {
+            if (f.Path == null)
+                continue;
+            try
+            {
+                state.Verified[Path.GetFileName(f.Path)] = new FileInfo(f.Path).LastWriteTimeUtc;
+            }
+            catch
+            {
+                // file vanished; ignore
+            }
+        }
     }
 }
