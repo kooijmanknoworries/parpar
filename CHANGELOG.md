@@ -2,6 +2,18 @@
 
 All notable changes to ParPar are documented here.
 
+## v1.3.1 - 2026-12-02
+
+### Fixed
+* **Monitor hang on large sets with a missing chunk (the v1.3.0 shifted-block scan).** The scan slid its block-sized window with a `Buffer.BlockCopy` of the *entire* window for every byte — O(file size × block size), i.e. roughly 23 seconds of work per MB of file at 1 MB block size (many hours on a large set). With nothing logged meanwhile, the monitor appeared frozen: after "Scan: N par2 file(s) found" no further line ever appeared, and the other sets were not revisited. The window is now kept in a ring buffer, so sliding costs O(1) per byte; a 23 MB / 1 MB-block set is scanned in well under a second.
+* **The shifted-block scan no longer wanders into the other sets.** A mid-file deletion shifts blocks only *within the same file* (or a renamed copy of it), never into another set's parts — those hold different data. The scan now searches the damaged file plus its numeric-suffix rename twins only, instead of every data file in the directory. On a directory with several large sets this removes the bulk of the wasted scanning.
+* **Long scans are no longer silent.** The repairer now logs when it starts scanning a file (`Scanning 'file' (23 MB) for 12 missing block(s) at shifted offsets`), each block it finds (`Found missing block at offset ...`), a heartbeat every 5 seconds while it is still searching (`… N MB scanned, X of Y found so far`), and how many blocks it recovered from the shift. The GUI/CLI progress bar also moves during the scan.
+
+### Changed
+* `par2 --version` now reports the real version from the assembly instead of a hardcoded "1.0".
+
+Verified on Windows 11: a 24 MB set (1 MB blocks) damaged by a 1 MB mid-file deletion is repaired by the monitor in seconds — the log shows the per-file scan, the 10 shifted blocks found at their new offsets, the 2 blocks reconstructed from recovery, and the rebuilt file's MD5 matching the stored full-file hash exactly.
+
 ## v1.3.0 - 2026-11-29
 
 ### Added

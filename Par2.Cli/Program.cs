@@ -379,7 +379,9 @@ internal static class Program
 
     private static int PrintVersion()
     {
-        Console.WriteLine("par2 (ParPar) version 1.0");
+        var v = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version!;
+        var vs = v.Build == 0 ? $"{v.Major}.{v.Minor}.{v.Revision}" : v.ToString();
+        Console.WriteLine($"par2 (ParPar) version {vs}");
         Console.WriteLine("A PAR 2.0 compatible recovery volume tool. Compatible with QuickPar.");
         return 0;
     }

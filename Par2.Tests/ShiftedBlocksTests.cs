@@ -97,6 +97,40 @@ public class ShiftedBlocksTests : IDisposable
     }
 
     [Fact]
+    public async Task ScansLargeFileQuicklyAndLogsProgress()
+    {
+        // Regression test for the O(filesize * blockSize) slide: the old
+        // per-byte Buffer.BlockCopy of the whole window took ~23 s per MB of
+        // file at 1 MB block size, i.e. ~3.5 minutes for the 16 MB file below.
+        // The ring-buffer slide is O(1) per byte, so this must finish in a few
+        // seconds. It also verifies the scan announces what it is doing, so a
+        // long scan is never silent.
+        int blockSize = 1 << 20; // 1 MB blocks: the worst case for the old code
+        var original = MakeData(16 << 20, 304);
+        string dataFile = Path.Combine(_dir, "big.mkv");
+        File.WriteAllBytes(dataFile, original);
+
+        var opt = new CreateOptions { BlockSize = blockSize, RecoveryBlockCount = 32, RecoveryFileCount = 4, Quiet = true, Log = _ => { } };
+        await Par2Writer.CreateAsync(opt, Path.Combine(_dir, "set.par2"), new[] { dataFile });
+
+        int gapStart = 8 * (1 << 20), gapLen = blockSize / 2;
+        var damaged = new byte[original.Length - gapLen];
+        Array.Copy(original, 0, damaged, 0, gapStart);
+        Array.Copy(original, gapStart + gapLen, damaged, gapStart, original.Length - (gapStart + gapLen));
+        File.WriteAllBytes(dataFile, damaged);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await RunRepairAsync();
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(60),
+            $"shifted-block scan took {sw.Elapsed.TotalSeconds:F1}s (the O(filesize*blocksize) slide is back)");
+        Assert.Equal(RepairStatus.Repaired, _lastStatus);
+        Assert.Equal(original, File.ReadAllBytes(dataFile));
+        Assert.Contains(_lastLog, l => l.Contains("shifted offsets"));
+    }
+
+    [Fact]
     public async Task InPlaceOverwriteStillWorksForAlignedDamage()
     {
         // Regression guard: a simple in-place overwrite (no mid-file deletion)

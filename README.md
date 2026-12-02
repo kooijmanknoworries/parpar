@@ -145,13 +145,18 @@ repeated work.
   deleted (or inserted) somewhere inside a source file, every block after the
   gap sits at the wrong offset, so a plain position-by-position check reports
   far more damage than is real. The repairer slides a block-sized window over
-  the whole file (a rolling CRC-32, O(1) per byte, confirmed by MD5 — the same
-  technique QuickPar uses), recovers the shifted blocks, reconstructs only the
-  truly missing ones, and reassembles the file with every block at its
-  canonical offset. The rebuilt file is verified against the set's stored
-  full-file MD5 *before* it replaces the original; the damaged original is
-  kept as `<name>.1`. A set that was previously "unrepairable" (more apparent
-  missing blocks than recovery blocks) is often repairable this way.
+  the file (a rolling CRC-32 kept in a ring buffer, O(1) per byte, confirmed by
+  MD5 — the same technique QuickPar uses), recovers the shifted blocks,
+  reconstructs only the truly missing ones, and reassembles the file with
+  every block at its canonical offset. The search is limited to the damaged
+  file (a mid-file deletion never shifts blocks into another set's parts), and
+  the scan is logged as it runs (`Scanning 'file' (N MB) for X missing
+  block(s)`, each block found, and a periodic progress line), so even a
+  multi-GB file is scanned quickly and you can see it working. The rebuilt file
+  is verified against the set's stored full-file MD5 *before* it replaces the
+  original; the damaged original is kept as `<name>.1`. A set that was
+  previously "unrepairable" (more apparent missing blocks than recovery blocks)
+  is often repairable this way.
 
 ## Compatibility
 

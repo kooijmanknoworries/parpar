@@ -36,6 +36,12 @@ public sealed class Par2Repairer
     private readonly Action<string> _log;
     private readonly bool _quiet;
 
+    // The progress object for the current run, kept as a field so the
+    // long-running per-byte scans (shifted-block search, whole-file hashing)
+    // can keep the UI progress bar moving while they work.
+    private IProgress<int>? _progress;
+    private DateTime _lastProgressAt = DateTime.MinValue;
+
     public Par2Repairer(Action<string>? log = null, bool quiet = false)
     {
         _log = log ?? (_ => { });
@@ -49,12 +55,29 @@ public sealed class Par2Repairer
     }
 
     /// <summary>
+    /// Report progress at most once per second, so the long per-byte scans
+    /// (shifted-block search, whole-file hash of many candidate files) keep a
+    /// UI progress bar moving and never look frozen.
+    /// </summary>
+    private void ReportProgressThrottled(int percent)
+    {
+        var now = DateTime.UtcNow;
+        if ((now - _lastProgressAt).TotalSeconds >= 1)
+        {
+            _lastProgressAt = now;
+            _progress?.Report(percent);
+        }
+    }
+
+    /// <summary>
     /// Run the repair. <paramref name="progress"/> (optional) is called with a
     /// percentage 0-100 as the repair advances, so a UI can show a progress
     /// bar for the set being repaired.
     /// </summary>
     public async Task<RepairReport> RunAsync(RecoverySet set, string baseDirectory, bool repair, CancellationToken ct = default, IProgress<int>? progress = null)
     {
+        _progress = progress;
+        _lastProgressAt = DateTime.MinValue;
         if (set.Main is not { } main)
             return new RepairReport(RepairStatus.Error, 0, 0, 0, set.Recovery.Count, Array.Empty<FileReport>(), "No main packet found for this set.");
 
@@ -583,16 +606,42 @@ public sealed class Par2Repairer
         if (wanted.Count == 0)
             return 0;
 
-        // The matched file first (the shifted blocks are most likely in it),
-        // then the other candidates (a part may hold them).
+        // A mid-file deletion shifts every later block earlier *within the
+        // same file*, so the missing blocks are always in the matched file (or
+        // a renamed copy of it, e.g. a downloader renamed the part). They can
+        // never be in another set's parts — those hold different data — so the
+        // search is limited to the matched file and its numeric-suffix twins.
+        // (Scanning the whole directory here previously made this step take
+        // many hours on a directory with a large set.)
+        string matchedName = Path.GetFileName(matchedPath);
         var ordered = new List<string> { matchedPath };
-        ordered.AddRange(candidates.Where(f => !string.Equals(f, matchedPath, StringComparison.OrdinalIgnoreCase)));
+        ordered.AddRange(candidates
+            .Where(f => !string.Equals(f, matchedPath, StringComparison.OrdinalIgnoreCase))
+            .Where(f => IsRenameTwin(Path.GetFileName(f), matchedName)));
 
         int bsN = (int)blockSize;
+        // Total data the search will read (all candidate files that hold at
+        // least one block), so progress can fill a 0-10% band as it goes.
+        long totalBytes = 0;
+        foreach (var f in ordered)
+        {
+            try { var len = new FileInfo(f).Length; if (len >= bsN) totalBytes += len - bsN; }
+            catch { /* file gone; ignore */ }
+        }
+
         var rolling = new RollingCrc32(bsN);
-        var win = new byte[bsN];
+        // The window is a ring buffer: sliding one byte forward moves the head
+        // index and writes the new byte into the slot the head vacated, which
+        // is O(1). (The old code did a Buffer.BlockCopy of the whole window on
+        // every byte, i.e. O(filesize * blockSize), which froze the monitor for
+        // hours on a large file.)
+        var ring = new byte[bsN];
+        int head = 0;
+        var confirm = new Md5Context();
         var chunk = new byte[81920];
         int recovered = 0;
+        long scannedBytes = 0;
+        var lastHeartbeat = DateTime.UtcNow;
 
         foreach (var file in ordered)
         {
@@ -601,16 +650,20 @@ public sealed class Par2Repairer
             int read = 0;
             while (read < bsN)
             {
-                int rn = await fs.ReadAsync(chunk, read, bsN - read, ct);
+                int want = Math.Min(chunk.Length, bsN - read);
+                int rn = await fs.ReadAsync(chunk, 0, want, ct);
                 if (rn <= 0)
                     break;
+                Buffer.BlockCopy(chunk, 0, ring, read, rn);
                 read += rn;
             }
             if (read < bsN)
                 continue; // shorter than one block: cannot hold any block
-            Array.Copy(chunk, 0, win, 0, bsN);
-            rolling.Start(win, bsN);
+            head = 0;
+            rolling.Start(ring, bsN);
             long winStart = 0;
+            long fileLen = fs.Length;
+            Log($"Scanning '{Path.GetFileName(file)}' ({fileLen / (1024 * 1024)} MB) for {stillMissing - recovered} missing block(s) at shifted offsets");
 
             int n;
             while (recovered < stillMissing && (n = await fs.ReadAsync(chunk, 0, chunk.Length, ct)) > 0)
@@ -621,25 +674,72 @@ public sealed class Par2Repairer
                     {
                         foreach (int b in list)
                         {
-                            if (!present[b] && verif.Entries[b].Hash.Equals(Md5Context.HashBytes(win)))
+                            if (present[b])
+                                continue;
+                            // CRC matched: confirm the whole window by MD5.
+                            // The window is not contiguous in the ring, so hash
+                            // the tail then the head. (Only done on the rare
+                            // CRC hit, so the O(blockSize) cost is negligible.)
+                            confirm.Reset();
+                            confirm.Update(ring.AsSpan(head, bsN - head));
+                            confirm.Update(ring.AsSpan(0, head));
+                            if (verif.Entries[b].Hash.Equals(confirm.Final()))
                             {
                                 present[b] = true;
                                 offsets[b] = winStart;
                                 recovered++;
+                                Log($"Found missing block at offset {winStart} in '{Path.GetFileName(file)}'");
                             }
                         }
                     }
                     if (recovered >= stillMissing)
                         break;
-                    byte dropped = win[0];
-                    Buffer.BlockCopy(win, 1, win, 0, bsN - 1);
-                    win[bsN - 1] = chunk[i];
+                    byte dropped = ring[head];
+                    ring[head] = chunk[i];
+                    head++;
+                    if (head == bsN)
+                        head = 0;
                     rolling.Slide(dropped, chunk[i]);
                     winStart++;
+                }
+                scannedBytes += n;
+                int percent = totalBytes > 0 ? (int)(10 * scannedBytes / totalBytes) : 10;
+                ReportProgressThrottled(percent);
+                var now = DateTime.UtcNow;
+                if ((now - lastHeartbeat).TotalMilliseconds >= 5000)
+                {
+                    lastHeartbeat = now;
+                    if (recovered < stillMissing)
+                        Log($"  … {scannedBytes / (1024 * 1024)} MB scanned, {recovered} of {stillMissing} missing block(s) found so far");
                 }
             }
         }
         return recovered;
+    }
+
+    /// <summary>
+    /// True when <paramref name="file"/> is the expected part name with a
+    /// numeric download suffix ("x.7z.001" -> "x.7z.001.1") or a trailing
+    /// ".1"/".2" (a file manager's rename of the expected part). The shifted
+    /// search uses this to also look at a renamed copy of the damaged part.
+    /// </summary>
+    private static bool IsRenameTwin(string file, string expected)
+    {
+        if (string.Equals(file, expected, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (file.StartsWith(expected + ".", StringComparison.OrdinalIgnoreCase))
+        {
+            int dot = file.LastIndexOf('.');
+            if (dot > expected.Length && int.TryParse(file[(dot + 1)..], out _))
+                return true;
+        }
+        if (expected.StartsWith(file + ".", StringComparison.OrdinalIgnoreCase))
+        {
+            int dot = expected.LastIndexOf('.');
+            if (dot > file.Length && int.TryParse(expected[(dot + 1)..], out _))
+                return true;
+        }
+        return false;
     }
 
     private static Task<Md5Hash> Md5OfAsync(string path, CancellationToken ct)
